@@ -15,219 +15,318 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 UA = "EpiSeek-OSINT/2.0 (epidemiological-research)"
 TIMEOUT = 12
 
+CUIT_ONLINE_BASE = "https://www.cuitonline.com"
+
+CUIT_ONLINE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "es-AR,es;q=0.9,en;q=0.8",
+    "Referer": f"{CUIT_ONLINE_BASE}/",
+    "Upgrade-Insecure-Requests": "1",
+}
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# BÚSQUEDA EN CUITONLINE.COM (WEB SCRAPING REAL - VERSIÓN CORREGIDA)
+# BÚSQUEDA EN CUITONLINE.COM
 # ═══════════════════════════════════════════════════════════════════════════════
+#
+# Desde 2025/2026 CuitOnline ofusca el texto visible (nombre, dirección, CUIT)
+# para bloquear scrapers: las etiquetas <h2>, <span>, etc. muestran letras
+# mezcladas. PERO deja intactos tres lugares que sí son confiables:
+#
+#   1) <title>            -> "NOMBRE (20-12345678-9), C.A.B.A. - Cuit Online"
+#   2) <h1>               -> nombre real
+#   3) <meta description> -> "NOMBRE · CUIT: ... · Persona Física · ..."
+#
+# Además la búsqueda por DNI/CUIT ya no expone href="/detalle/..." en el HTML,
+# pero el CUIT sí aparece legible en <span class="cuit">. Con ese CUIT se puede
+# entrar directo a https://www.cuitonline.com/detalle/<cuit sin guiones>.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _resp_text(response) -> str:
+    """Devuelve el HTML respetando UTF-8 (CuitOnline no siempre lo declara)."""
+    enc = (response.encoding or "").lower()
+    if enc in ("", "iso-8859-1", "latin-1"):
+        response.encoding = "utf-8"
+    return response.text
+
+
+def _clean_html(text: str) -> str:
+    """Quita etiquetas y normaliza espacios."""
+    if not text:
+        return ""
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = text.replace("&nbsp;", " ").replace("&amp;", "&")
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def _fmt_cuit(digits: str) -> str:
+    digits = re.sub(r"\D", "", digits or "")
+    if len(digits) == 11:
+        return f"{digits[:2]}-{digits[2:10]}-{digits[10]}"
+    return ""
+
+
+def _meta_content(html: str, name: str) -> str:
+    """Lee <meta name="..."> en cualquier orden de atributos."""
+    patterns = [
+        rf'<meta\s+name=["\']{name}["\']\s+content=["\']([^"\']*)["\']',
+        rf'<meta\s+content=["\']([^"\']*)["\']\s+name=["\']{name}["\']',
+    ]
+    for pat in patterns:
+        m = re.search(pat, html, re.I | re.S)
+        if m:
+            return _clean_html(m.group(1))
+    return ""
+
+
+def _titulo_limpio(html: str) -> str:
+    m = re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I)
+    return _clean_html(m.group(1)) if m else ""
+
+
+def _h1_limpio(html: str) -> str:
+    m = re.search(r"<h1[^>]*>(.*?)</h1>", html, re.S | re.I)
+    return _clean_html(m.group(1)) if m else ""
+
+
+def _provincia_legible(valor: str) -> str:
+    """Normaliza abreviaturas que usa CuitOnline en el <title>."""
+    if not valor:
+        return ""
+    v = valor.strip().rstrip(".")
+    mapa = {
+        "C.A.B.A": "Ciudad Autónoma de Buenos Aires",
+        "CABA": "Ciudad Autónoma de Buenos Aires",
+        "Pcia. Bs. As": "Buenos Aires",
+        "Bs. As": "Buenos Aires",
+    }
+    return mapa.get(v, valor.strip())
+
+
+def _parsear_detalle(html: str, url: str, tipo_hint: str = "") -> dict:
+    """
+    Extrae identidad de una página /detalle/ de CuitOnline usando SOLO las
+    fuentes que el sitio no ofusca: title, h1 y meta description.
+    """
+    titulo = _titulo_limpio(html)
+    h1 = _h1_limpio(html)
+    meta = _meta_content(html, "description")
+
+    cuit = ""
+    m = re.search(r"\((\d{2}-\d{8}-\d)\)", titulo)
+    if m:
+        cuit = m.group(1)
+    if not cuit:
+        m = re.search(r"CUIT[:\s]*(\d{2}-?\d{8}-?\d)", meta, re.I)
+        if m:
+            cuit = _fmt_cuit(m.group(1))
+    if not cuit:
+        m = re.search(r"/detalle/(\d{11})", url)
+        if m:
+            cuit = _fmt_cuit(m.group(1))
+
+    # Nombre: meta description es la fuente más confiable.
+    nombre = ""
+    if meta:
+        if "(CUIT" in meta.upper():
+            nombre = meta.split("(CUIT")[0].strip()
+        elif "·" in meta:
+            nombre = meta.split("·")[0].strip()
+        elif ":" in meta:
+            nombre = meta.split(":")[0].strip()
+    if not nombre:
+        nombre = h1
+    if not nombre and titulo:
+        nombre = titulo.split("(")[0].strip()
+
+    tipo = tipo_hint
+    if not tipo:
+        if re.search(r"Persona\s+Jur[ií]dica", meta, re.I):
+            tipo = "Persona Jurídica"
+        elif re.search(r"Persona\s+F[ií]sica", meta, re.I):
+            tipo = "Persona Física"
+
+    # La meta description de personas jurídicas trae:
+    #   NOMBRE · CUIT: ... · Persona Jurídica · direccion · Localidad: X
+    direccion = localidad = provincia = ""
+    if "·" in meta:
+        partes = [p.strip() for p in meta.split("·")]
+        for i, parte in enumerate(partes):
+            low = parte.lower()
+            if low.startswith("localidad:"):
+                localidad = parte.split(":", 1)[1].strip()
+            elif low.startswith("provincia:"):
+                provincia = parte.split(":", 1)[1].strip()
+            elif low.startswith("direcci"):
+                direccion = parte.split(":", 1)[1].strip()
+            elif low.startswith("nacionalidad:"):
+                pass
+            elif (
+                i > 2
+                and not low.startswith("cuit")
+                and "persona" not in low
+                and not localidad
+                and not direccion
+                and len(parte) > 4
+            ):
+                # segmento de dirección sin etiqueta
+                direccion = parte
+
+    # Si el título trae la provincia abreviada ("..., C.A.B.A. - Cuit Online")
+    if not provincia and titulo:
+        m = re.search(r"\),\s*([^\-]+?)\s*-\s*Cuit Online", titulo, re.I)
+        if m:
+            provincia = m.group(1).strip()
+    provincia = _provincia_legible(provincia)
+
+    return {
+        "Nombre": nombre,
+        "CUIT": cuit,
+        "Tipo": tipo or "Persona Física",
+        "Genero": "",
+        "URL": url,
+        "Detalles": {
+            "Direccion": direccion,
+            "Localidad": localidad,
+            "Provincia": provincia,
+            "Nacionalidad": "",
+            "Actividad": "",
+            "Actividades": [],
+            "Impuestos": "",
+            "Impuestos_Activos": [],
+            "Empleador": "",
+            "Fecha_Inscripcion": "",
+        },
+    }
+
+
+def _cuits_de_busqueda(html: str) -> list:
+    """
+    Extrae CUITs legibles del listado de resultados y su tipo de persona.
+    Devuelve [(cuit, tipo), ...] sin duplicados y en orden de aparición.
+    """
+    encontrados = []
+    vistos = set()
+
+    # Partimos el HTML por cada resultado
+    bloques = re.split(r'<div\s+class=["\']hit["\']', html, flags=re.I)
+    for bloque in bloques[1:]:
+        m = re.search(r'<span\s+class=["\']cuit["\']>\s*([\d\-]{11,14})\s*</span>', bloque, re.I)
+        if not m:
+            continue
+        cuit = _fmt_cuit(m.group(1))
+        if not cuit or cuit in vistos:
+            continue
+        vistos.add(cuit)
+        if re.search(r"Persona\s+Jur[ií]dica", bloque, re.I):
+            tipo = "Persona Jurídica"
+        elif re.search(r"Persona\s+F[ií]sica", bloque, re.I):
+            tipo = "Persona Física"
+        else:
+            tipo = ""
+        encontrados.append((cuit, tipo))
+
+    # Respaldo: cualquier CUIT legible en la página
+    if not encontrados:
+        for raw in re.findall(r'<span\s+class=["\']cuit["\']>\s*([\d\-]{11,14})\s*</span>', html, re.I):
+            cuit = _fmt_cuit(raw)
+            if cuit and cuit not in vistos:
+                vistos.add(cuit)
+                encontrados.append((cuit, ""))
+
+    return encontrados
+
+
+def _fetch_detalle(session, cuit: str, tipo_hint: str = "") -> dict | None:
+    digits = re.sub(r"\D", "", cuit)
+    if len(digits) != 11:
+        return None
+    url = f"{CUIT_ONLINE_BASE}/detalle/{digits}"
+    try:
+        time.sleep(0.35)
+        r = session.get(url, headers=CUIT_ONLINE_HEADERS, timeout=15, allow_redirects=True)
+        if r.status_code != 200:
+            return None
+        item = _parsear_detalle(_resp_text(r), r.url, tipo_hint)
+        if not (item.get("Nombre") or item.get("CUIT")):
+            return None
+        return item
+    except Exception as e:
+        print(f"Error obteniendo detalle de {cuit}: {e}")
+        return None
+
 
 def buscar_cuitonline(query: str) -> list:
     """
-    Busca información en cuitonline.com por DNI, CUIT o nombre.
-    Extrae nombre, CUIT, género, dirección, localidad, provincia, actividades, impuestos.
+    Busca por DNI, CUIT/CUIL o nombre en CuitOnline.
+    Flujo nuevo (el sitio cambió en 2026):
+      1. Si el dato ya es un CUIT -> ir directo a /detalle/<cuit>.
+      2. Si no, buscar en search.php y leer los CUIT del listado.
+      3. Entrar a cada /detalle/<cuit> y leer title/h1/meta description.
+    Devuelve hasta 5 resultados con nombre, CUIT, tipo y (si existe) domicilio.
     """
-    resultados = []
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-    }
-    
+    q = (query or "").strip()
+    if not q:
+        return []
+
+    # Normalizar DNI: CuitOnline ahora exige los 8 dígitos (con cero inicial).
+    # Ej.: "3552120" -> "03552120"; "12.345.678" -> "12345678".
+    digits = re.sub(r"\D", "", q)
+    if re.fullmatch(r"[\d.\-]+", q):
+        if len(digits) <= 8:
+            q = digits.zfill(8)
+        elif len(digits) == 11:
+            q = digits
+
+    session = requests.Session()
+
+    # 1) CUIT directo
+    if len(digits) == 11 and re.fullmatch(r"\d{2}-?\d{8}-?\d", re.sub(r"[.\s]", "", q)):
+        item = _fetch_detalle(session, digits)
+        return [item] if item else []
+
+    # 2) Búsqueda normal
     try:
-        url = f"https://www.cuitonline.com/search.php?q={quote_plus(query)}"
-        response = requests.get(url, headers=headers, timeout=15)
-        
-        if response.status_code != 200:
+        url = f"{CUIT_ONLINE_BASE}/search.php?q={quote_plus(q)}"
+        r = session.get(url, headers=CUIT_ONLINE_HEADERS, timeout=15, allow_redirects=True)
+        if r.status_code != 200:
             return []
-        
-        html = response.text
-        
-        # ============================================================
-        # MÉTODO 1: Buscar link de detalle directo
-        # ============================================================
-        link_match = re.search(r'<a href="(/detalle/[^"]+)"[^>]*>.*?<h2[^>]*>(.*?)</h2>', html, re.DOTALL | re.IGNORECASE)
-        
-        if link_match:
-            url_detalle = f"https://www.cuitonline.com{link_match.group(1)}"
-            nombre = re.sub(r'<[^>]+>', '', link_match.group(2)).strip()
-            
-            cuit_match = re.search(r'<span class="cuit">(\d{2}-\d{8}-\d{1})</span>', html)
-            cuit = cuit_match.group(1) if cuit_match else ''
-            
-            genero_match = re.search(r'<i>(masculino|femenino)</i>', html, re.IGNORECASE)
-            genero = genero_match.group(1).capitalize() if genero_match else ''
-            
-            detalles = obtener_detalles_pagina(url_detalle, headers)
-            
-            resultados.append({
-                'Nombre': nombre,
-                'CUIT': cuit,
-                'Tipo': 'Persona Física',
-                'Genero': genero,
-                'URL': url_detalle,
-                'Detalles': detalles
-            })
-        
-        # ============================================================
-        # MÉTODO 2: Si el método 1 falla, buscar directamente
-        # ============================================================
-        elif not resultados:
-            nombre_match = re.search(r'<h2[^>]*class="denominacion"[^>]*>(.*?)</h2>', html, re.DOTALL)
-            if nombre_match:
-                nombre = re.sub(r'<[^>]+>', '', nombre_match.group(1)).strip()
-                
-                cuit_match = re.search(r'(\d{2}-\d{8}-\d{1})', html)
-                cuit = cuit_match.group(1) if cuit_match else ''
-                
-                genero_match = re.search(r'Persona Física.*?<i>(.*?)</i>', html, re.DOTALL | re.IGNORECASE)
-                genero = genero_match.group(1).capitalize() if genero_match else ''
-                
-                # Buscar nacionalidad
-                nacionalidad_match = re.search(r'Persona Física.*?\(.*?\)', html, re.DOTALL)
-                nacionalidad = ''
-                if nacionalidad_match:
-                    texto = nacionalidad_match.group(0)
-                    if 'Argentino' in texto:
-                        nacionalidad = 'Argentina'
-                
-                direccion_match = re.search(r'Direcci[oó]n[^:]*:\s*<[^>]*>\s*([^<]+)', html, re.IGNORECASE)
-                direccion = direccion_match.group(1).strip() if direccion_match else ''
-                
-                localidad_match = re.search(r'Localidad[^:]*:\s*<[^>]*>\s*([^<]+)', html, re.IGNORECASE)
-                localidad = localidad_match.group(1).strip() if localidad_match else ''
-                
-                provincia_match = re.search(r'Provincia[^:]*:\s*<[^>]*>\s*([^<]+)', html, re.IGNORECASE)
-                provincia = provincia_match.group(1).strip() if provincia_match else ''
-                
-                detalles = {
-                    'Direccion': direccion,
-                    'Localidad': localidad,
-                    'Provincia': provincia,
-                    'Nacionalidad': nacionalidad,
-                    'Actividad': '',
-                    'Impuestos': ''
-                }
-                
-                resultados.append({
-                    'Nombre': nombre,
-                    'CUIT': cuit,
-                    'Tipo': 'Persona Física',
-                    'Genero': genero,
-                    'URL': url,
-                    'Detalles': detalles
-                })
-        
-        return resultados[:5]
-        
+        html = _resp_text(r)
+
+        # A veces redirige directo al detalle único
+        if "/detalle/" in r.url:
+            item = _parsear_detalle(html, r.url)
+            return [item] if (item.get("Nombre") or item.get("CUIT")) else []
+
+        # 3) Listado -> detalle de cada CUIT
+        resultados = []
+        for cuit, tipo_hint in _cuits_de_busqueda(html)[:5]:
+            item = _fetch_detalle(session, cuit, tipo_hint)
+            if item:
+                resultados.append(item)
+
+        return resultados
     except Exception as e:
         print(f"Error en buscar_cuitonline: {e}")
         return []
 
 
-def obtener_detalles_pagina(url: str, headers: dict) -> dict:
-    """
-    Obtiene TODOS los detalles de la página de detalle de una persona.
-    Extrae dirección, localidad, provincia, actividades, impuestos, etc.
-    """
-    detalles = {
-        'Direccion': '',
-        'Localidad': '',
-        'Provincia': '',
-        'Nacionalidad': '',
-        'Actividad': '',
-        'Actividades': [],
-        'Impuestos': '',
-        'Impuestos_Activos': [],
-        'Empleador': '',
-        'Fecha_Inscripcion': ''
-    }
-    
+def obtener_detalles_pagina(url: str, headers: dict | None = None) -> dict:
+    """Compatibilidad con versiones anteriores: detalles de una URL /detalle/."""
     try:
-        time.sleep(0.5)
-        response = requests.get(url, headers=headers, timeout=10)
-        
-        if response.status_code != 200:
-            return detalles
-        
-        html = response.text
-        
-        # 1. Nacionalidad
-        nac_match = re.search(r'Persona Física[^,]*,\s*([A-Za-zÁÉÍÓÚáéíóúñÑ]+)', html, re.IGNORECASE)
-        if nac_match:
-            detalles['Nacionalidad'] = nac_match.group(1).strip()
-        
-        # 2. Dirección
-        dir_match = re.search(r'<strong>Direcci[oó]n</strong>\s*:?\s*</?(?:td|div)[^>]*>\s*([^<]+)', html, re.IGNORECASE | re.DOTALL)
-        if not dir_match:
-            dir_match = re.search(r'Direcci[oó]n\s*:?\s*</?(?:td|div)[^>]*>\s*([^<]+)', html, re.IGNORECASE)
-        if dir_match:
-            detalles['Direccion'] = re.sub(r'<[^>]+>', '', dir_match.group(1)).strip()
-        
-        # 3. Localidad
-        loc_match = re.search(r'<strong>Localidad</strong>\s*:?\s*</?(?:td|div)[^>]*>\s*([^<]+)', html, re.IGNORECASE | re.DOTALL)
-        if not loc_match:
-            loc_match = re.search(r'Localidad\s*:?\s*</?(?:td|div)[^>]*>\s*([^<]+)', html, re.IGNORECASE)
-        if loc_match:
-            detalles['Localidad'] = re.sub(r'<[^>]+>', '', loc_match.group(1)).strip()
-        
-        # 4. Provincia
-        prov_match = re.search(r'<strong>Provincia</strong>\s*:?\s*</?(?:td|div)[^>]*>\s*([^<]+)', html, re.IGNORECASE | re.DOTALL)
-        if not prov_match:
-            prov_match = re.search(r'Provincia\s*:?\s*</?(?:td|div)[^>]*>\s*([^<]+)', html, re.IGNORECASE)
-        if prov_match:
-            detalles['Provincia'] = re.sub(r'<[^>]+>', '', prov_match.group(1)).strip()
-        
-        # 5. Fecha de inscripción
-        fecha_match = re.search(r'Fecha de inscripci[oó]n\s*:?\s*</?(?:td|div)[^>]*>\s*([^<]+)', html, re.IGNORECASE)
-        if fecha_match:
-            detalles['Fecha_Inscripcion'] = re.sub(r'<[^>]+>', '', fecha_match.group(1)).strip()
-        
-        # 6. Empleador
-        emp_match = re.search(r'Empleador\s*:?\s*</?(?:td|div)[^>]*>\s*([^<]+)', html, re.IGNORECASE)
-        if emp_match:
-            detalles['Empleador'] = re.sub(r'<[^>]+>', '', emp_match.group(1)).strip()
-        
-        # 7. Impuestos activos
-        impuestos_section = re.search(r'Impuestos activos[^:]*:\s*(.*?)(?=<br|</div|$)', html, re.DOTALL | re.IGNORECASE)
-        if impuestos_section:
-            imp_text = impuestos_section.group(1)
-            impuestos = re.findall(r'([A-ZÁÉÍÓÚÑ\s]+(?:PERSONAS FISICAS|EXENTO|INSCRIPTO|NO INSCRIPTO)?)', imp_text, re.IGNORECASE)
-            detalles['Impuestos_Activos'] = [i.strip() for i in impuestos if i.strip() and len(i.strip()) > 3]
-            detalles['Impuestos'] = ' | '.join(detalles['Impuestos_Activos'][:5])
-        
-        # 8. Actividades económicas
-        act_section = re.search(r'Actividad(?:es)?[^:]*:\s*(.*?)(?=Nota:|$)', html, re.DOTALL | re.IGNORECASE)
-        if act_section:
-            act_text = act_section.group(1)
-            actividades = re.findall(r'(\d+\s*-\s*[^<]+?)(?=<br|</div|$)', act_text)
-            if actividades:
-                detalles['Actividades'] = [a.strip() for a in actividades if a.strip()]
-                detalles['Actividad'] = detalles['Actividades'][0] if detalles['Actividades'] else ''
-        
-        # 9. Búsqueda en tabla de datos
-        if not detalles['Direccion'] and not detalles['Localidad']:
-            patron_tabla = r'<td[^>]*class="[^"]*label[^"]*"[^>]*>(.*?)</td>\s*<td[^>]*class="[^"]*dato[^"]*"[^>]*>(.*?)</td>'
-            matches = re.findall(patron_tabla, html, re.DOTALL | re.IGNORECASE)
-            
-            for match in matches:
-                clave = re.sub(r'<[^>]+>', '', match[0]).strip().lower()
-                valor = re.sub(r'<[^>]+>', '', match[1]).strip()
-                
-                if 'direcci' in clave:
-                    detalles['Direccion'] = valor
-                elif 'localidad' in clave:
-                    detalles['Localidad'] = valor
-                elif 'provincia' in clave:
-                    detalles['Provincia'] = valor
-                elif 'nacionalidad' in clave:
-                    detalles['Nacionalidad'] = valor
-                elif 'actividad' in clave:
-                    detalles['Actividad'] = valor
-                elif 'fecha de inscripci' in clave:
-                    detalles['Fecha_Inscripcion'] = valor
-                    
+        time.sleep(0.35)
+        r = requests.get(url, headers=headers or CUIT_ONLINE_HEADERS, timeout=12, allow_redirects=True)
+        if r.status_code != 200:
+            return {}
+        return _parsear_detalle(_resp_text(r), r.url).get("Detalles", {})
     except Exception as e:
         print(f"Error obteniendo detalles de {url}: {e}")
-    
-    return detalles
+        return {}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -343,7 +442,7 @@ def buscar_inaturalist(query: str, max_pages=5) -> pd.DataFrame:
                     })
             except Exception:
                 break
-    
+
     df = pd.DataFrame(obs_totales)
     if not df.empty and 'Fecha' in df.columns:
         df['Fecha'] = pd.to_datetime(df['Fecha'], errors='coerce')
@@ -359,7 +458,7 @@ def buscar_gbif(query: str, limit=500) -> pd.DataFrame:
     """Extrae registros de biodiversidad reales del GBIF."""
     registros = []
     seen = set()
-    
+
     def _fetch_gbif(params_str, max_records=300):
         for offset in range(0, max_records, 300):
             try:
@@ -391,13 +490,13 @@ def buscar_gbif(query: str, limit=500) -> pd.DataFrame:
                     })
             except Exception:
                 break
-    
+
     _fetch_gbif(f"q={quote_plus(query)}", limit)
-    
+
     if ' ' in query:
         apellido = query.split()[-1]
         _fetch_gbif(f"recordedBy={quote_plus(apellido)}", min(limit, 300))
-    
+
     df = pd.DataFrame(registros)
     if not df.empty and 'Fecha' in df.columns:
         df['Fecha'] = pd.to_datetime(df['Fecha'], errors='coerce')
@@ -445,7 +544,7 @@ def construir_timeline(df_inat: pd.DataFrame, df_gbif: pd.DataFrame) -> pd.DataF
     """Fusiona datos de múltiples fuentes en un timeline unificado."""
     frames = []
     cols = ['Fecha', 'lat', 'lon', 'Lugar', 'Especie', 'Plataforma', 'URL']
-    
+
     for df_src in [df_inat, df_gbif]:
         if df_src is not None and not df_src.empty:
             df_copy = df_src.copy()
@@ -456,10 +555,10 @@ def construir_timeline(df_inat: pd.DataFrame, df_gbif: pd.DataFrame) -> pd.DataF
                 if c not in df_copy.columns:
                     df_copy[c] = ''
             frames.append(df_copy[use_cols].copy())
-    
+
     if not frames:
         return pd.DataFrame()
-    
+
     df = pd.concat(frames, ignore_index=True)
     df['Fecha'] = pd.to_datetime(df['Fecha'], errors='coerce')
     df = df.dropna(subset=['lat', 'lon'])
@@ -472,7 +571,7 @@ def analizar_paises_visitados(timeline: pd.DataFrame) -> dict:
     paises = {}
     if timeline.empty:
         return paises
-    
+
     for _, row in timeline.iterrows():
         lat, lon = row.get('lat'), row.get('lon')
         if pd.isna(lat) or pd.isna(lon):
@@ -483,7 +582,7 @@ def analizar_paises_visitados(timeline: pd.DataFrame) -> dict:
             pais_candidato = partes[-1]
         else:
             pais_candidato = lugar
-        
+
         if pais_candidato and len(pais_candidato) > 1:
             if pais_candidato not in paises:
                 paises[pais_candidato] = {
@@ -493,7 +592,7 @@ def analizar_paises_visitados(timeline: pd.DataFrame) -> dict:
                 }
             paises[pais_candidato]['registros'] += 1
             paises[pais_candidato]['ultima_vez'] = row.get('Fecha')
-    
+
     return paises
 
 
@@ -514,7 +613,7 @@ def analizar_velocidad_desplazamiento(timeline: pd.DataFrame) -> pd.DataFrame:
     """Detecta saltos geográficos sospechosos (velocidad de desplazamiento)."""
     if timeline.empty or len(timeline) < 2:
         return pd.DataFrame()
-    
+
     saltos = []
     prev = None
     for _, row in timeline.iterrows():
@@ -535,7 +634,7 @@ def analizar_velocidad_desplazamiento(timeline: pd.DataFrame) -> pd.DataFrame:
                 'Sospechoso': vel > 900,
             })
         prev = row.to_dict()
-    
+
     return pd.DataFrame(saltos)
 
 
@@ -547,7 +646,7 @@ def generar_enlaces_osint(query: str, tipo: str) -> list:
     """Genera enlaces de búsqueda organizados por categoría."""
     q = quote_plus(query)
     qr = query.replace(' ', '')
-    
+
     enlaces = [
         {"cat": "🌿 Naturaleza", "nombre": "iNaturalist", "url": f"https://www.inaturalist.org/people/{qr}", "prioridad": 1},
         {"cat": "🌿 Naturaleza", "nombre": "eBird", "url": f"https://ebird.org/profile/{qr}", "prioridad": 1},
@@ -562,12 +661,12 @@ def generar_enlaces_osint(query: str, tipo: str) -> list:
         {"cat": "📄 Documentos", "nombre": "CuitOnline", "url": f"https://www.cuitonline.com/search.php?q={q}", "prioridad": 1},
         {"cat": "📄 Documentos", "nombre": "Dateas", "url": f"https://www.dateas.com/es/consulta_cuit_cuil?name=&cuit={qr}", "prioridad": 1},
     ]
-    
+
     if tipo in ['documento', 'cuit']:
         enlaces.extend([
             {"cat": "📄 Documentos", "nombre": "Boletín Oficial", "url": f"https://www.boletinoficial.gob.ar/search?q={q}", "prioridad": 1},
         ])
-    
+
     return enlaces
 
 
@@ -584,7 +683,7 @@ def ejecutar_analisis_completo(query: str, progress_callback=None):
         'timestamp': datetime.now().isoformat(),
         'variaciones': generar_variaciones_username(query),
     }
-    
+
     if progress_callback:
         progress_callback(10, "Buscando en iNaturalist...")
     resultados['inaturalist'] = buscar_inaturalist(query)
@@ -592,35 +691,35 @@ def ejecutar_analisis_completo(query: str, progress_callback=None):
     if progress_callback:
         progress_callback(25, "Extrayendo identidad de CuitOnline...")
     resultados['cuitonline'] = buscar_cuitonline(query)
-    
+
     if progress_callback:
         progress_callback(35, "Buscando en GBIF...")
     resultados['gbif'] = buscar_gbif(query)
-    
+
     if progress_callback:
         progress_callback(55, "Verificando Wayback Machine...")
     resultados['wayback'] = buscar_wayback(query)
-    
+
     if progress_callback:
         progress_callback(70, "Construyendo timeline...")
     resultados['timeline'] = construir_timeline(
         resultados['inaturalist'], resultados['gbif']
     )
-    
+
     if progress_callback:
         progress_callback(80, "Analizando desplazamientos...")
     resultados['desplazamientos'] = analizar_velocidad_desplazamiento(
         resultados['timeline']
     )
-    
+
     if progress_callback:
         progress_callback(85, "Analizando países visitados...")
     resultados['paises'] = analizar_paises_visitados(resultados['timeline'])
-    
+
     if progress_callback:
         progress_callback(90, "Generando enlaces OSINT...")
     resultados['enlaces'] = generar_enlaces_osint(query, tipo)
-    
+
     total_obs = len(resultados['inaturalist']) + len(resultados['gbif'])
     total_geo = len(resultados['timeline'])
     resultados['stats'] = {
@@ -632,8 +731,15 @@ def ejecutar_analisis_completo(query: str, progress_callback=None):
         'total_identidades': len(resultados['cuitonline']),
         'tiene_datos_reales': (total_obs > 0 or len(resultados['cuitonline']) > 0),
     }
-    
+
     if progress_callback:
         progress_callback(100, "Análisis completo.")
-    
+
     return resultados
+
+
+# Fix CuitOnline 2026 + ARCA + BCRA (si el archivo esta presente)
+try:
+    from cuitonline_fix import buscar_cuitonline, obtener_detalles_pagina
+except Exception:
+    pass
