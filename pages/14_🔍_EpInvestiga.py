@@ -275,30 +275,33 @@ if buscar and query and query.strip():
         else:
             st.info("Datos insuficientes para análisis de desplazamiento (se necesitan al menos 2 observaciones geolocalizadas).")
     
-    # ═══ TAB: IDENTIDAD (CuitOnline) ═════════════════════════════════════
+    # ═══ TAB: IDENTIDAD (CuitOnline + ARCA + BCRA) ══════════════════════
     with tab_ident:
         if cuit_data:
             st.subheader(f"🆔 Identidades encontradas - {len(cuit_data)} registros")
             for res in cuit_data:
                 with st.container():
-                    st.markdown(f"### {res['Nombre']}")
+                    st.markdown(f"### {res.get('Nombre') or 'Sin nombre'}")
                     ic1, ic2, ic3 = st.columns(3)
-                    ic1.write(f"**CUIT/DNI:** {res['CUIT']}")
-                    ic2.write(f"**Tipo:** {res['Tipo']}")
-                    # Perfil en nueva pestaña
-                    ic3.markdown(f'**Página:** <a href="{res["URL"]}" target="_blank" rel="noopener noreferrer">🔗 Ver Perfil</a>', unsafe_allow_html=True)
-                    
-                    if res.get('Detalles'):
-                        det = res['Detalles']
-                        with st.expander("Ver detalles de domicilio y ubicación", expanded=True):
-                            st.write(f"**Dirección:** {det.get('Direccion', 'No disponible')}")
-                            st.write(f"**Localidad/Provincia:** {det.get('Localidad', '---')} ({det.get('Provincia', '')})")
-                            st.write(f"**Género:** {det.get('Genero', '---')}")
-                            st.write(f"**Nacionalidad:** {det.get('Nacionalidad', '---')}")
+                    ic1.write(f"**CUIT/DNI:** {res.get('CUIT') or 'Sin dato'}")
+                    ic2.write(f"**Tipo:** {res.get('Tipo') or 'Sin dato'}")
+                    ic3.markdown(f'**Página:** <a href="{res.get("URL", "")}" target="_blank" rel="noopener noreferrer">🔗 Ver Perfil</a>', unsafe_allow_html=True)
+
+                    det = res.get('Detalles') or {}
+                    with st.expander("Domicilio y datos adicionales (ARCA / BCRA)", expanded=True):
+                        if det.get('Direccion') or det.get('Localidad'):
+                            st.write(f"**Dirección:** {det.get('Direccion') or 'Sin dato'}")
+                            st.write(f"**Localidad/Provincia:** {det.get('Localidad') or 'Sin dato'} ({det.get('Provincia') or ''})")
+                        else:
+                            st.caption("Domicilio no publicado para personas físicas en las fuentes consultadas.")
+                        for linea in (res.get('Resumen_Datos') or []):
+                            st.write("• " + linea)
+                        if res.get('Fuente'):
+                            st.caption("Fuentes: " + ", ".join(res['Fuente']))
                     st.divider()
         else:
-            st.info("No se encontraron registros de identidad detallados. Probá buscando por CUIT o DNI exacto.")
- 
+            st.info("No se encontraron registros de identidad. Probá con un CUIT (30-54668997-9), un DNI sin cero inicial (3552120) o un nombre completo.")
+
     # ═══ TAB: iNATURALIST (con enlaces en nueva pestaña) ═════════════════════════════
     with tab_inat:
         if not df_inat.empty:
@@ -405,6 +408,8 @@ if buscar and query and query.strip():
                 if res.get('Detalles'):
                     det = res['Detalles']
                     report += f"  - Domicilio: {det.get('Direccion','')}, {det.get('Localidad','')} ({det.get('Provincia','')})\n"
+                for linea in (res.get('Resumen_Datos') or []):
+                    report += f"  - {linea}\n"
         else:
             report += "- No se encontraron datos de identidad detallados.\n"
 
