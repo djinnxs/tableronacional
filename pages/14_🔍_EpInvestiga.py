@@ -293,7 +293,12 @@ if buscar and query and query.strip():
                             st.write(f"**Dirección:** {det.get('Direccion') or 'Sin dato'}")
                             st.write(f"**Localidad/Provincia:** {det.get('Localidad') or 'Sin dato'} ({det.get('Provincia') or ''})")
                         else:
-                            st.caption("Domicilio no publicado para personas físicas en las fuentes consultadas.")
+                            es_juridica = "jur" in (res.get('Tipo') or '').lower()
+                            st.caption(
+                                "Domicilio no informado para esta persona jurídica en las fuentes consultadas."
+                                if es_juridica
+                                else "Domicilio no publicado para personas físicas en las fuentes consultadas."
+                            )
                         for linea in (res.get('Resumen_Datos') or []):
                             st.write("• " + linea)
                         if res.get('Fuente'):
