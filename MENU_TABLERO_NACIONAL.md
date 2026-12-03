@@ -175,7 +175,17 @@ El menú lateral izquierdo reúne las hojas de trabajo. Cada hoja responde a una
 **Cómo se usa:**
 1. En la barra lateral elegir el **Evento a auditar** (“(Todos)” o uno puntual).
 2. Elegir el **Rango de años**.
-3. Ajustar el umbral de **semanas consecutivas sin notificación** para la alerta de silencio.
+3. Ajustar el umbral de **semanas consecutivas sin notificación** para la alerta de silencio (viene en 4).
+
+**Sobre ese umbral (cómo usarlo):**
+
+- Define cuántas semanas seguidas en cero hacen falta para que una provincia aparezca en la tabla como “silencio”. No modifica los datos: solo decide **qué aparece** y **con qué etiqueta**.
+- **En 2:** aparece casi cualquier provincia con dos semanas sin casos. Detecta antes, pero genera muchas alertas por el retraso normal de notificación. Es para monitoreo temprano, no para sacar conclusiones.
+- **En 4 (valor sugerido):** deja pasar el retraso habitual y marca silencios de un mes o más. Etiquetas: aviso 4–5 semanas, alerta 6–11, crítico 12 o más.
+- **En 6:** solo muestra silencios largos. Hay menos falsas alarmas, pero se puede descubrir tarde una caída real de la notificación; además “crítico” recién aparece a las 18 semanas.
+- El umbral actúa **solo en la pestaña Silencios**. El gráfico de abajo marca en rojo todas las semanas en cero sin importar el valor elegido.
+- En la tabla aparecen solo jurisdicciones que en algún momento notificaron ese evento. Una provincia que nunca notificó no se muestra como silencio.
+
 4. Recorrer las cinco pestañas:
    - **Completitud:** heatmap semana × año.
    - **ICN provincial:** índice de consistencia de notificación por provincia.
