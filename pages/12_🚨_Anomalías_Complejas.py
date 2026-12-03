@@ -49,8 +49,11 @@ h1,h2,h3{font-family:'Share Tech Mono',monospace!important;color:#00e5ff!importa
 .alert-green{background:linear-gradient(135deg,#0a1a0a,#0f2a0f);border:1px solid #4ade8044;
   border-left:4px solid #4ade80;border-radius:6px;padding:14px;color:#bbf7d0;
   font-family:'Share Tech Mono',monospace;font-size:.82rem;margin:8px 0}
-.stTabs [data-baseweb="tab"]{background:#0d1b2a;border-radius:4px;padding:8px 16px;
-  font-family:'Share Tech Mono',monospace;color:#8ecae6}
+.stTabs [role="tab"]{background:#0d1b2a;border-radius:4px;padding:8px 16px;
+  font-family:'Share Tech Mono',monospace}
+.stTabs [role="tab"],.stTabs [role="tab"] *{color:#00e5ff!important}
+.stTabs [role="tab"]:not([aria-selected="true"]):hover,
+.stTabs [role="tab"]:not([aria-selected="true"]):hover *{color:#ef4444!important}
 .stTabs [aria-selected="true"]{background:linear-gradient(135deg,#023e8a,#0077b6)!important;color:#00e5ff!important}
 hr{border-color:#1a3a5c!important}
 div.stButton>button{background:linear-gradient(90deg,#7c2d12,#9a3412);color:#fff;
